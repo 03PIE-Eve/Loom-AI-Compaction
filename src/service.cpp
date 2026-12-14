@@ -42,9 +42,10 @@ QString decoded(const QString& raw)
     return validText(result) ? result : QString{};
 }
 
-bool valid(const CompactionInput& request)
+bool valid(const CompactionInput& request, bool measured)
 {
-    if (request.route.endpoint.isEmpty() || request.route.model.isEmpty() || request.turns.isEmpty()
+    if (request.route.endpoint.isEmpty() || request.route.model.isEmpty()
+        || (measured ? !request.automatic : request.turns.isEmpty())
         || request.covered < 0 || request.covered > request.turns.size()
         || (request.covered ? !validText(request.activeText) : !request.activeText.isEmpty())) return false;
     if (request.automatic ? request.question.trimmed().isEmpty() : (!request.question.isEmpty() || request.covered))
@@ -64,9 +65,9 @@ class Job final : public std::enable_shared_from_this<Job> {
 public:
     Job(CompactionInput input, std::shared_ptr<CompactionResult> output,
         pr::ServiceRef<GatewayPort> gateway, pr::CancellationToken lifetime,
-        std::shared_ptr<pr::qt::QtScheduler> scheduler)
+        std::shared_ptr<pr::qt::QtScheduler> scheduler, MeasureQuestion measure)
         : input_(std::move(input)), result_(std::move(output)), gateway_(std::move(gateway)),
-          lifetime_(lifetime), scheduler_(std::move(scheduler)),
+          lifetime_(lifetime), scheduler_(std::move(scheduler)), measure_(std::move(measure)),
           covered_(input_.covered), summary_(input_.activeText)
     {
         QObject::connect(&watcher_, &QTimer::timeout, &watcher_, [this] {
@@ -89,8 +90,13 @@ public:
 
 private:
     bool cancelled() const { return input_.cancel.isCancellationRequested() || lifetime_.isCancellationRequested(); }
-    void cancelledResult() { done_.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Compaction cancelled")); }
-    void fail(const QString& reason) { done_.reject(pr::makeError(pr::ErrorCode::InvalidArgument, reason.toStdString())); }
+    void reject(pr::ErrorInfo error)
+    {
+        measure_ = {};
+        done_.reject(std::move(error));
+    }
+    void cancelledResult() { reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Compaction cancelled")); }
+    void fail(const QString& reason) { reject(pr::makeError(pr::ErrorCode::InvalidArgument, reason.toStdString())); }
     void tooLarge() { fail(QStringLiteral("无法在保留完整问答的同时满足上下文预算，请缩短问题或选择更小的摘要范围。")); }
 
     template<typename T, typename Next> void call(GatewayRequest request, Next next)
@@ -106,9 +112,9 @@ private:
         });
         invoked.thenOn(scheduler_, [self = shared_from_this(), value, next = std::move(next)](const pr::Result<void>& status) {
             if (self->cancelled()) return self->cancelledResult();
-            if (!status.hasValue()) { self->done_.reject(status.error()); return; }
+            if (!status.hasValue()) return self->reject(status.error());
             if (!*value) return self->fail(QStringLiteral("模型网关未返回结果。"));
-            if (!(*value)->hasValue()) { self->done_.reject((*value)->error()); return; }
+            if (!(*value)->hasValue()) return self->reject((*value)->error());
             next((*value)->value());
         });
     }
@@ -143,18 +149,38 @@ private:
         return false;
     }
 
+    // Session alone can assemble an input with authorized attachments. Each
+    // invocation has its own result slot and settles before the next one starts.
+    void measureInput(bool minimum, std::function<void(const TokenBudget&)> next)
+    {
+        if (cancelled()) return cancelledResult();
+        if (!measure_) {
+            auto messages = minimum ? summaryMessages({input_.turns.last()}, 0, {})
+                                    : summaryMessages(input_.turns, covered_, summary_);
+            messages.append({"user", input_.question});
+            return call<TokenBudget>({input_.route, std::move(messages), stop_.token()}, std::move(next));
+        }
+        auto budget = std::make_shared<TokenBudget>();
+        try {
+            auto measured = measure_(minimum ? 0 : covered_, minimum ? QString{} : summary_,
+                                     minimum, stop_.token(), budget);
+            measured.thenOn(scheduler_, [self = shared_from_this(), budget, next = std::move(next)]
+                            (const pr::Result<void>& status) {
+                if (self->cancelled()) return self->cancelledResult();
+                if (!status.hasValue()) return self->reject(status.error());
+                next(*budget);
+            });
+        } catch (...) {
+            reject(pr::makeError(pr::ErrorCode::CallbackFailed, "Question measurement callback failed"));
+        }
+    }
+
     void measureQuestion()
     {
-        auto messages = summaryMessages(input_.turns, covered_, summary_);
-        messages.append({"user", input_.question});
-        call<TokenBudget>({input_.route, std::move(messages), stop_.token()}, [this](const TokenBudget& budget) {
+        measureInput(false, [this](const TokenBudget& budget) {
             if (!budgetValid(budget)) return;
             limit_ = budget.contextLimit;
-            if (budget.promptTokens <= limit_ - std::min(maxSummaryTokens, limit_ / 4)) {
-                if (totals_.calls) complete();
-                else { *result_ = {}; done_.resolve(); }
-                return;
-            }
+            if (budget.promptTokens <= limit_ - std::min(maxSummaryTokens, limit_ / 4)) return complete();
             if (totals_.calls >= maxPasses || budget.promptTokens >= previousCost_) return tooLarge();
             previousCost_ = budget.promptTokens;
             candidate_ = 0;
@@ -168,9 +194,7 @@ private:
     void measureMinimum()
     {
         if (input_.turns.size() - covered_ <= 1) return tooLarge();
-        auto messages = summaryMessages({input_.turns.last()}, 0, {});
-        messages.append({"user", input_.question});
-        call<TokenBudget>({input_.route, std::move(messages), stop_.token()}, [this](const TokenBudget& budget) {
+        measureInput(true, [this](const TokenBudget& budget) {
             if (!budgetValid(budget)) return;
             if (budget.promptTokens >= limit_ - std::min(maxSummaryTokens, limit_ / 4)) return tooLarge();
             search(1, input_.turns.size() - covered_ - 1);
@@ -222,8 +246,11 @@ private:
 
     void complete()
     {
-        totals_.text = summary_;
-        totals_.covered = covered_;
+        measure_ = {};
+        if (totals_.calls) {
+            totals_.text = summary_;
+            totals_.covered = covered_;
+        }
         *result_ = totals_;
         done_.resolve();
     }
@@ -233,6 +260,7 @@ private:
     pr::ServiceRef<GatewayPort> gateway_;
     pr::CancellationToken lifetime_;
     std::shared_ptr<pr::qt::QtScheduler> scheduler_;
+    MeasureQuestion measure_;
     int covered_ = 0, limit_ = 0, candidate_ = 0, previousCost_ = std::numeric_limits<int>::max();
     QString summary_;
     CompactionResult totals_;
@@ -241,17 +269,28 @@ private:
     pr::Promise<void> done_;
 };
 
-class Strategy final : public CompactionPort {
+class Strategy final : public CompactionPort, public MeasuredCompactionPort {
 public:
     explicit Strategy(pr::ServiceRef<GatewayPort> gateway) : gateway_(std::move(gateway)) {}
     Task prepare(CompactionInput input, std::shared_ptr<CompactionResult> result) override
     {
-        if (!result || !valid(input))
-            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Invalid compaction scope"));
-        return std::make_shared<Job>(std::move(input), std::move(result), gateway_, lifetime, scheduler_)->start();
+        return run(std::move(input), {}, std::move(result));
+    }
+    Task prepareMeasured(CompactionInput input, MeasureQuestion measure, std::shared_ptr<CompactionResult> result) override
+    {
+        if (!measure)
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Question measurement required"));
+        return run(std::move(input), std::move(measure), std::move(result));
     }
     pr::CancellationToken lifetime;
 private:
+    Task run(CompactionInput input, MeasureQuestion measure, std::shared_ptr<CompactionResult> result)
+    {
+        if (!result || !valid(input, bool(measure)))
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Invalid compaction scope"));
+        return std::make_shared<Job>(std::move(input), std::move(result), gateway_, lifetime, scheduler_,
+                                     std::move(measure))->start();
+    }
     pr::ServiceRef<GatewayPort> gateway_;
     std::shared_ptr<pr::qt::QtScheduler> scheduler_ = std::make_shared<pr::qt::QtScheduler>();
 };
@@ -269,8 +308,12 @@ plugin_runtime::Task<void> activateCompaction(plugin_runtime::Context root)
         }, "loom.ai.compaction.calls");
         if (!effect.hasValue()) return pr::failedTask(effect.error());
         auto result = context.provide<CompactionPort>({compactionKey}, strategy);
-        return result.hasValue() ? effect.value().ready() : pr::failedTask(result.error());
-    }, {pr::ServiceRequirement::of<GatewayPort>({gatewayKey})}, {pr::ServiceOutput::of<CompactionPort>({compactionKey})});
+        if (!result.hasValue()) return pr::failedTask(result.error());
+        auto measured = context.provide<MeasuredCompactionPort>({measuredCompactionKey}, strategy);
+        return measured.hasValue() ? effect.value().ready() : pr::failedTask(measured.error());
+    }, {pr::ServiceRequirement::of<GatewayPort>({gatewayKey})},
+       {pr::ServiceOutput::of<CompactionPort>({compactionKey}),
+        pr::ServiceOutput::of<MeasuredCompactionPort>({measuredCompactionKey})});
     auto child = root.inject(runtime);
     return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
 }
