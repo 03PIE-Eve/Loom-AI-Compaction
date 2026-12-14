@@ -2,11 +2,13 @@
 
 会话压缩策略插件。使用本机模型网关的 Token 计量和摘要生成能力，为手动预览或超预算的直接问答提供候选摘要。自动策略保留最新完整的一轮问答和当前问题。原始消息仍保存在会话插件中。
 
+0.3.0 增加可选的 `MeasuredCompactionPort`。Session 可将资料和图片计入本轮预算，压缩策略只接收授权的问答文字。没有历史或只有一轮历史时也会检查预算，输入过大时会直接提示缩短问题。
+
 可独立停用。未启用压缩时依然可以直接问答和恢复已有摘要。超预算时请缩短当前输入或新建会话。
 
 ## 构建
 
-在 MSVC x64 开发环境中分别将 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS` 指向已安装的 Loom SDK 0.4.0、Qt 5.15.2 和 LoomAiContracts 2.1。
+在 MSVC x64 开发环境中分别将 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS` 指向已安装的 Loom SDK 0.4.0、Qt 5.15.2 和 LoomAiContracts 2.6.0 或兼容的更高版本。
 
 ```powershell
 cmake --preset msvc-release

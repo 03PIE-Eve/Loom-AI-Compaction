@@ -5,6 +5,7 @@
 #include <QElapsedTimer>
 #include <QQueue>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -58,6 +59,141 @@ public:
         return done.task();
     }
 };
+
+void verifyMeasured()
+{
+    pr::Kernel kernel(std::make_shared<pr::qt::QtScheduler>());
+    auto runtime = kernel.registerPlugin("compaction", loom_ai::activateCompaction).value();
+    auto instance = kernel.mount(runtime).value();
+    wait(instance.whenActiveAfter());
+    auto lookup = [&] { return kernel.services().find<MeasuredCompactionPort>({measuredCompactionKey}); };
+    require(!lookup().hasValue(), "Measured strategy active without gateway");
+    auto gateway = std::make_shared<Gateway>();
+    auto publisher = kernel.services().stage<GatewayPort>({gatewayKey}, gateway).value();
+    require(publisher.publish().hasValue(), "Gateway publication failed");
+    until([&] { return lookup().hasValue(); }, "Measured strategy did not activate");
+
+    CompactionInput input;
+    input.route = gateway->current();
+    input.automatic = true;
+    input.question = "Current question";
+    std::shared_ptr<CompactionResult> output;
+    auto prepare = [&](MeasureQuestion measure) {
+        output = std::make_shared<CompactionResult>();
+        return lookup().value().invoke([&, measure = std::move(measure)](MeasuredCompactionPort& port) {
+            return port.prepareMeasured(input, measure, output);
+        });
+    };
+    struct Scope { int covered; QString summary; bool minimum; };
+    QVector<Scope> scopes;
+    QQueue<TokenBudget> costs;
+    MeasureQuestion measure = [&](int covered, QString summary, bool minimum, pr::CancellationToken cancel,
+                                  std::shared_ptr<TokenBudget> budget) {
+        require(!cancel.isCancellationRequested(), "Cancelled callback entered");
+        scopes.append({covered, summary, minimum});
+        if (costs.isEmpty()) return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigIo, "Measurement failed"));
+        *budget = costs.dequeue();
+        return pr::completedTask();
+    };
+    wait(prepare({}), false);
+    input.automatic = false;
+    input.turns = {{"one", "Question", "Answer"}};
+    input.question.clear();
+    wait(prepare(measure), false);
+    input.automatic = true;
+    wait(prepare(measure), false);
+    input.question = "Current question";
+    input.turns.clear();
+    require(scopes.isEmpty(), "Invalid measured scope was evaluated");
+    auto original = kernel.services().find<CompactionPort>({compactionKey}).value();
+    wait(original.invoke([&](CompactionPort& port) { return port.prepare(input, output); }), false);
+    for (int count : {0, 1}) {
+        if (count) input.turns.append({"last", "Last question", "Last answer"});
+        for (int cost : {3072, 3073}) {
+            scopes.clear();
+            costs.enqueue({cost, 4096});
+            wait(prepare(measure), cost == 3072);
+            require(scopes.size() == 1 && !scopes[0].minimum && !scopes[0].covered && scopes[0].summary.isEmpty()
+                    && output->text.isEmpty() && !output->calls, "Short context measured incorrectly");
+        }
+    }
+    require(gateway->measurements.isEmpty() && gateway->requests.isEmpty(), "Short context reached summarizer");
+
+    input.turns.prepend({"middle", "Middle question", "Middle answer"});
+    input.turns.prepend({"earlier", "Earlier question", "Earlier answer"});
+    input.turns.prepend({"old", "Old question", "Old answer"});
+    input.covered = 1;
+    input.activeText = "Existing";
+    costs.enqueue({1000, 4096});
+    wait(prepare(measure));
+    require(!output->covered && output->text.isEmpty(), "Unchanged input replaced existing summary");
+    for (TokenBudget minimum : {TokenBudget{3072, 4096}, TokenBudget{100, 8192}, TokenBudget{}}) {
+        scopes.clear();
+        costs.enqueue({4000, 4096});
+        costs.enqueue(minimum);
+        wait(prepare(measure), false);
+        require(scopes.size() == 2 && scopes.last().minimum && !scopes.last().covered && scopes.last().summary.isEmpty()
+                && gateway->measurements.isEmpty() && gateway->requests.isEmpty(), "Invalid minimum generated a summary");
+    }
+
+    scopes.clear();
+    for (int cost : {4000, 1000, 3500, 1800}) costs.enqueue({cost, 4096});
+    for (int cost : {2000, 3300, 2100}) gateway->costs.enqueue({cost, 4096});
+    wait(prepare(measure));
+    require(output->covered == 3 && output->text == "Brief" && output->calls == 2 && output->inputTokens == 24
+            && scopes.size() == 4 && !scopes[0].minimum && scopes[0].covered == 1 && scopes[0].summary == "Existing"
+            && scopes[1].minimum && !scopes[1].covered && scopes[1].summary.isEmpty()
+            && !scopes[2].minimum && scopes[2].covered == 2 && scopes[2].summary == "Brief"
+            && !scopes[3].minimum && scopes[3].covered == 3 && scopes[3].summary == "Brief",
+            "Measured multi-pass scope lost");
+    require(gateway->measurements.size() == 3 && gateway->requests.size() == 2, "Unexpected direct gateway calls");
+    for (const auto& request : gateway->measurements + gateway->requests) {
+        require(request.summary && !request.image && request.materials.isEmpty() && request.materialIds.isEmpty()
+                && request.messages.size() == 2 && !request.messages[1].text.contains("Current question")
+                && !request.messages[1].text.contains("Last question") && !request.messages[1].text.contains("Old question"),
+                "Question or protected history leaked to summarizer");
+    }
+
+    // Even after successful generation, a failed final measurement must not publish a result.
+    costs.enqueue({4000, 4096});
+    costs.enqueue({1000, 4096});
+    gateway->costs.enqueue({2000, 4096});
+    gateway->costs.enqueue({2100, 4096});
+    require(wait(prepare(measure), false)->error().code == pr::ErrorCode::ConfigIo && !output->calls
+            && output->text.isEmpty() && gateway->requests.size() == 3, "Final measurement failure lost");
+    int calls = 0;
+    auto throwing = [&](int, QString, bool, pr::CancellationToken, std::shared_ptr<TokenBudget> budget) -> pr::Task<void> {
+        if (++calls == 2) throw std::runtime_error("test callback");
+        *budget = {4000, 4096};
+        return pr::completedTask();
+    };
+    require(wait(prepare(throwing), false)->error().code == pr::ErrorCode::CallbackFailed && calls == 2,
+            "Thrown callback left a pending job");
+
+    for (bool retire : {false, true}) {
+        pr::Promise<void> held;
+        pr::CancellationSource stop;
+        input.cancel = stop.token();
+        std::optional<pr::CancellationToken> token;
+        auto pending = prepare([&](int, QString, bool, pr::CancellationToken cancel, std::shared_ptr<TokenBudget> budget) {
+            token = cancel;
+            *budget = {500, 4096};
+            return held.task();
+        });
+        until([&] { return token.has_value(); }, "Callback not entered");
+        std::optional<pr::Task<pr::CleanupReport>> stopped;
+        if (retire) stopped = instance.stop();
+        else stop.requestCancel();
+        until([&] { return token->isCancellationRequested(); }, "Pending measurement did not receive cancellation");
+        require(!pending.isReady(), "Measurement lease released too early");
+        held.resolve();
+        wait(pending, false);
+        if (stopped) wait(*stopped);
+        require(!output->calls && output->text.isEmpty(), "Cancelled measurement published a result");
+    }
+    require(!lookup().hasValue() && publisher.retire().hasValue(), "Measured strategy still active");
+    require(wait(kernel.close())->value().quiescent, "Measured jobs not drained");
+}
 
 void verify()
 {
@@ -172,6 +308,10 @@ void verify()
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { verify(); return 0; }
+    try {
+        if (app.arguments().contains("--measured")) verifyMeasured();
+        else verify();
+        return 0;
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
