@@ -1,5 +1,11 @@
 # Loom AI Compaction
 
+## 0.6.0
+
+适配 Windows x64 的 Loom 2.2.0 和工作台契约 9，使用 PluginRuntime 1.0.0、AI Contracts 3.2.0 重新构建。作为 LLM 1.6.x 的可选配套，换版须重启。摘要提交与恢复仍由 Session 管理。
+
+本次未执行 LLM 测试，模型计量、候选摘要生成及自动压缩仍待复验。
+
 ## 0.5.0
 
 使用 AI Contracts 3.1.0 独立构建。摘要仍由 Session 控制授权和提交，基础短问答可单独停用压缩。
