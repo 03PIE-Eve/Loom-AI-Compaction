@@ -63,14 +63,17 @@ public:
 void verifyMeasured()
 {
     pr::Kernel kernel(std::make_shared<pr::qt::QtScheduler>());
-    auto runtime = kernel.registerPlugin("compaction", loom_ai::activateCompaction).value();
+    auto runtime = kernel.registerPlugin("compaction", loom_ai::activateCompaction,
+                                         loom_ai::compactionInputs(), loom_ai::compactionOutputs()).value();
     auto instance = kernel.mount(runtime).value();
-    wait(instance.whenActiveAfter());
+    until([&] { return instance.snapshot().value().state == pr::InstanceState::Pending; },
+          "Root did not wait for gateway");
     auto lookup = [&] { return kernel.services().find<MeasuredCompactionPort>({measuredCompactionKey}); };
     require(!lookup().hasValue(), "Measured strategy active without gateway");
     auto gateway = std::make_shared<Gateway>();
     auto publisher = kernel.services().stage<GatewayPort>({gatewayKey}, gateway).value();
     require(publisher.publish().hasValue(), "Gateway publication failed");
+    wait(instance.whenActiveAfter());
     until([&] { return lookup().hasValue(); }, "Measured strategy did not activate");
 
     CompactionInput input;
@@ -198,14 +201,17 @@ void verifyMeasured()
 void verify()
 {
     pr::Kernel kernel(std::make_shared<pr::qt::QtScheduler>());
-    auto runtime = kernel.registerPlugin("compaction", loom_ai::activateCompaction).value();
+    auto runtime = kernel.registerPlugin("compaction", loom_ai::activateCompaction,
+                                         loom_ai::compactionInputs(), loom_ai::compactionOutputs()).value();
     auto instance = kernel.mount(runtime).value();
     auto gateway = std::make_shared<Gateway>();
-    wait(instance.whenActiveAfter());
+    until([&] { return instance.snapshot().value().state == pr::InstanceState::Pending; },
+          "Root did not wait for gateway");
     auto lookup = [&] { return kernel.services().find<CompactionPort>({compactionKey}); };
     require(!lookup().hasValue(), "Strategy active without gateway");
     auto publisher = kernel.services().stage<GatewayPort>({gatewayKey}, gateway).value();
     require(publisher.publish().hasValue(), "Gateway publication failed");
+    wait(instance.whenActiveAfter());
     until([&] { return lookup().hasValue(); }, "Strategy did not activate");
     CompactionInput input;
     input.route = gateway->current();

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LoomAiCompaction VERSION 0.6.0 LANGUAGES CXX)
+project(LoomAiCompaction VERSION 0.6.1 LANGUAGES CXX)
 if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
@@ -20,4 +20,10 @@ if(BUILD_TESTING)
     target_link_libraries(loom_ai_compaction_test PRIVATE loom_ai_compaction_service)
     add_test(NAME compaction.strategy COMMAND loom_ai_compaction_test)
     add_test(NAME compaction.measured COMMAND loom_ai_compaction_test --measured)
+endif()
+
+# 仅在隔离验收目录构建换版对照，不进入发行包。
+option(LOOM_UPDATE_TESTS "Build Windows replacement fixtures" OFF)
+if(BUILD_TESTING AND LOOM_UPDATE_TESTS)
+    add_subdirectory(tests/hot_update EXCLUDE_FROM_ALL)
 endif()
