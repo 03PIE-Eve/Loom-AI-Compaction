@@ -15,7 +15,6 @@ inline constexpr bool transfersState = false;
 
 using Primary = ai::CompactionPort;
 inline const ServiceKey primaryKey{ai::compactionKey};
-inline const QStringList companions{"session"};
 
 /** @brief 固定结果和可控迟到应答，不传输任何网络数据。 */
 struct Offline final : ai::GatewayPort {
