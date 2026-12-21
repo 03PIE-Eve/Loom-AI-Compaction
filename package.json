@@ -1,6 +1,6 @@
 {
   "formatVersion": 2,
-  "lifecycle": "restartOnly",
+  "lifecycle": "replaceWhenIdle",
   "stateTransfer": false,
   "kind": "service",
   "name": "Loom AI Compaction",

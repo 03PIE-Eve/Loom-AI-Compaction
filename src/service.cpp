@@ -1,3 +1,6 @@
+/** @file service.cpp
+ * @brief 在本代策略的有效期内执行测量、压缩和取消。
+ */
 #include "service.hpp"
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QJsonArray>
@@ -296,25 +299,20 @@ private:
 };
 }
 
-plugin_runtime::Task<void> activateCompaction(plugin_runtime::Context root)
+/** @brief 根实例在网关可用后发布两个入口，退役时向所有作业传递取消。 */
+plugin_runtime::Task<void> activateCompaction(plugin_runtime::Context context)
 {
-    pr::Runtime runtime([](pr::Context context) {
-        const auto gateway = context.consume<GatewayPort>({gatewayKey});
-        if (!gateway.hasValue()) return pr::failedTask(gateway.error());
-        auto strategy = std::make_shared<Strategy>(gateway.value());
-        auto effect = context.effect([strategy](pr::EffectSetupContext setup) {
-            strategy->lifetime = setup.cancellation();
-            return pr::completedTask();
-        }, "loom.ai.compaction.calls");
-        if (!effect.hasValue()) return pr::failedTask(effect.error());
-        auto result = context.provide<CompactionPort>({compactionKey}, strategy);
-        if (!result.hasValue()) return pr::failedTask(result.error());
-        auto measured = context.provide<MeasuredCompactionPort>({measuredCompactionKey}, strategy);
-        return measured.hasValue() ? effect.value().ready() : pr::failedTask(measured.error());
-    }, {pr::ServiceRequirement::of<GatewayPort>({gatewayKey})},
-       {pr::ServiceOutput::of<CompactionPort>({compactionKey}),
-        pr::ServiceOutput::of<MeasuredCompactionPort>({measuredCompactionKey})});
-    auto child = root.inject(runtime);
-    return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
+    const auto gateway = context.consume<GatewayPort>({gatewayKey});
+    if (!gateway.hasValue()) return pr::failedTask(gateway.error());
+    auto strategy = std::make_shared<Strategy>(gateway.value());
+    auto effect = context.effect([strategy](pr::EffectSetupContext setup) {
+        strategy->lifetime = setup.cancellation();
+        return pr::completedTask();
+    }, "loom.ai.compaction.calls");
+    if (!effect.hasValue()) return pr::failedTask(effect.error());
+    auto result = context.provide<CompactionPort>({compactionKey}, strategy);
+    if (!result.hasValue()) return pr::failedTask(result.error());
+    auto measured = context.provide<MeasuredCompactionPort>({measuredCompactionKey}, strategy);
+    return measured.hasValue() ? effect.value().ready() : pr::failedTask(measured.error());
 }
 }
