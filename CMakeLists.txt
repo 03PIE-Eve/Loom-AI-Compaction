@@ -21,3 +21,9 @@ if(BUILD_TESTING)
     add_test(NAME compaction.strategy COMMAND loom_ai_compaction_test)
     add_test(NAME compaction.measured COMMAND loom_ai_compaction_test --measured)
 endif()
+
+# 仅在隔离验收目录构建换版对照，不进入发行包。
+option(LOOM_UPDATE_TESTS "Build Windows replacement fixtures" OFF)
+if(BUILD_TESTING AND LOOM_UPDATE_TESTS)
+    add_subdirectory(tests/hot_update EXCLUDE_FROM_ALL)
+endif()

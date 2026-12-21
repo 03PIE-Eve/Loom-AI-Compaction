@@ -8,3 +8,36 @@ permissions:
 jobs:
   package:
     uses: 03PIE-Eve/Loom-AI-Contracts/.github/workflows/windows.yml@3f30adb71339e13ea187e347de3cace7087556d8 # v3.2.0
+  hot-update:
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: 03PIE-Eve/Loom
+          ref: 2ce11230f9da9bb80f7a050c37afd79d30884f98ce6ccfa2827215d3e2264182 # Loom 2.2.8 candidate
+          path: loom
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: 03PIE-Eve/Loom-AI-Contracts
+          ref: 3f30adb71339e13ea187e347de3cace7087556d8
+          path: contracts
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: plugin-release-assets
+          path: release
+      - name: Test real DLL replacement, binding retirement and recovery
+        shell: pwsh
+        run: ./loom/tests/installed_update/verify.ps1 -Project .
+      - if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: hot-update-evidence
+          path: build/evidence
+          if-no-files-found: warn
