@@ -34,6 +34,8 @@ jobs:
           path: release
       - name: Test real DLL replacement, binding retirement and recovery
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: ./loom/tests/installed_update/verify.ps1 -Project .
       - if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
