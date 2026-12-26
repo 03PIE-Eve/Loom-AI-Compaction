@@ -9,7 +9,8 @@ namespace pilot {
 namespace ai = loom_ai::ports;
 inline constexpr auto moduleId = "org.loom.ai.compaction";
 inline constexpr auto pluginId = "loom.ai.compaction";
-inline constexpr auto oldVersion = "0.6.0", firstVersion = "0.6.1", nextVersion = "0.6.2", failedVersion = "0.6.3";
+inline constexpr auto oldVersion = "0.6.0", firstVersion = "0.6.1", nextVersion = "0.6.2";
+inline constexpr FailureVersions failures{"0.6.3"};
 inline constexpr auto oldPolicy = "restartOnly";
 inline constexpr bool transfersState = false;
 
@@ -28,7 +29,12 @@ struct Offline final : ai::GatewayPort {
     /** @brief 请求可以停在网关内，测试方在取消后才提交迟到结果。 */
     Task<ai::GatewayReply> generate(ai::GatewayRequest input, std::function<void(QString)>) override
     {
-        CHECK(input.summary);
+        if (!input.summary) {
+            CHECK(input.messages.size() == 1 && input.messages.front().text == "Original question");
+            Promise<ai::GatewayReply> answer;
+            answer.resolve(ai::GatewayReply{"Original answer", 12, 3});
+            return answer.task();
+        }
         ++requests;
         cancel = input.cancel;
         reply = Promise<ai::GatewayReply>();
@@ -49,6 +55,7 @@ struct Scenario {
     std::shared_ptr<Offline> gateway = std::make_shared<Offline>();
     std::optional<ServiceRef<ai::GatewayPort>> upstream;
     std::optional<ServiceRef<ai::AutoCompactionSessionPort>> session;
+    QString obsoletePreview;
 
     /** @brief 先提供网关，保证首次打开和恢复工作区时依赖一致。 */
     void prepare(Kernel& kernel, bool)
@@ -81,6 +88,68 @@ struct Scenario {
     auto retirement(Kernel& kernel, bool) const
     {
         return checkRetired<ai::MeasuredCompactionPort>(kernel, {ai::measuredCompactionKey});
+    }
+
+    /** @brief 让正式会话保存原文，换版与回退后拒绝旧预览，重开核实原文和已应用的摘要。 */
+    void verifyHistory(Kernel& kernel, const QString& phase)
+    {
+        using namespace ai;
+        const auto conversation = kernel.services().find<SessionPort>(sessionKey).value();
+        const auto summaries = kernel.services().find<SessionSummaryPort>({sessionSummaryKey}).value();
+        SessionSnapshot view;
+        SummarySnapshot summary;
+        std::unique_ptr<SessionSubscription> observer, watch;
+        conversation.withService([&](auto& port) {
+            observer = port.subscribe([&](const auto& state) { view = state; });
+        }).value();
+        summaries.withService([&](auto& port) {
+            watch = port.watch([&](const auto& state) { summary = state; });
+        }).value();
+        CHECK(observer && watch);
+        until([&] { return summary.available; }, "session did not bind compaction");
+        const auto route = gateway->current();
+        if (phase == "first") {
+            CHECK(view.sessions.isEmpty());
+            completed(conversation.invoke([&](auto& port) {
+                return port.submit({{}, "first-question", "Original question", route});
+            }));
+        } else if (phase == "reopen") {
+            CHECK(view.sessions.size() == 1);
+            const auto id = view.sessions.front().id;
+            completed(conversation.invoke([&](auto& port) { return port.command({SessionAction::Select, id, {}}); }));
+        }
+        until([&] { return !view.busy && view.turns.size() == 1; }, "missing original turn");
+        const auto id = view.selectedId;
+        const auto end = view.turns.front().runId;
+        const auto original = [&] {
+            CHECK(!id.isEmpty() && view.selectedId == id && summary.sessionId == id);
+            CHECK(view.turns.size() == 1 && view.turns.front().runId == end);
+            CHECK(view.turns.front().prompt == "Original question" && view.turns.front().answer == "Original answer");
+        };
+        original();
+        if (phase == "reopen") {
+            CHECK(summary.activeText == "Brief");
+        } else {
+            const auto preview = [&] {
+                completed(summaries.invoke([&](auto& port) { return port.preview(id, end, route); }));
+                CHECK(summary.previewText == "Brief" && !summary.previewId.isEmpty());
+                return summary.previewId;
+            };
+            if (!obsoletePreview.isEmpty()) {
+                CHECK(!settled(summaries.invoke([&](auto& port) { return port.apply(id, obsoletePreview); }))->hasValue());
+                CHECK(summary.activeText.isEmpty());
+            }
+            const auto fresh = preview();
+            completed(summaries.invoke([&](auto& port) { return port.apply(id, fresh); }));
+            CHECK(summary.activeText == "Brief" && summary.previewId.isEmpty());
+            if (phase == "first" || phase == "next") {
+                completed(summaries.invoke([&](auto& port) { return port.restore(id); }));
+                CHECK(summary.activeText.isEmpty());
+                obsoletePreview = preview();
+            }
+        }
+        original();
+        std::cout << "UPDATE sessionHistory=" << phase.toStdString() << " original=1 summary=1" << std::endl;
     }
 
     /** @brief 逐代完成手动预览、带计量的自动压缩和网关已收到取消后的迟到应答。 */
@@ -126,6 +195,7 @@ struct Scenario {
         const auto cancelled = settled(pending);
         CHECK(!cancelled->hasValue() && cancelled->error().code == ErrorCode::OperationCancelled);
         CHECK(output->text.isEmpty() && !output->calls);
+        if (integrated) verifyHistory(kernel, phase);
         std::cout << "UPDATE compaction=" << phase << " measured=3 cancelled=1 lateDiscarded=1" << std::endl;
     }
 };

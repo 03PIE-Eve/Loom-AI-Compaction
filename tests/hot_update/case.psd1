@@ -2,11 +2,18 @@
 @{
     Module = 'org.loom.ai.compaction'
     Asset = 'loom_ai_compaction.pluginpkg'
-    Version = '0.6.1'
+    Version = '0.6.2'
     Manifest = $true
     ContractsVariable = 'LOOM_AI_CONTRACTS'
     TestTarget = 'loom_ai_compaction_test'
     Samples = @(
+        @{
+            Name = 'first'
+            Repository = 'Loom-AI-Compaction'
+            Version = '0.6.1'
+            Asset = 'loom_ai_compaction.pluginpkg'
+            Sha256 = '0e00043a91a988291c725dd205ffbda4fdfe1e92cbddc7c0f578a2abc8c4a8ca'
+        },
         @{
             Name = 'old'
             Repository = 'Loom-AI-Compaction'
